@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Lights Out Blitz - exact minimum number of presses (GF(2) + nullspace enum)."""
+"""Lights Out Blitz - exact minimum number of presses.
+
+The press-effect matrix depends only on the board size N, so it is reduced
+once per size: a Gauss-Jordan pass over the matrix augmented with an
+identity block records, for every pivot unknown, the exact set of board
+lights that determines it, the parity conditions a board must satisfy to
+be solvable at all, and a basis of the quiet patterns (press sets that
+change nothing).  Each board then costs a few parity dot products on
+Python ints plus a scan of the quiet-pattern combinations for the
+lightest solution.
+"""
 import sys, os, glob
 
 
@@ -7,7 +17,7 @@ def read_input():
     if len(sys.argv) > 1:
         with open(sys.argv[1]) as f:
             return f.read(), None
-    ins = glob.glob('/input/*.in')
+    ins = sorted(glob.glob('/input/*.in'))
     if len(ins) == 1:
         with open(ins[0]) as f:
             data = f.read()
@@ -25,19 +35,25 @@ def write_output(text, outpath):
         sys.stdout.write(text)
 
 
-def gf_solve(N, board):
+def build_operator(N):
+    # Cell (r, c) uses bit r*N + (N-1-c) everywhere (board rows are read as
+    # binary numbers, so this matches the parsed board int directly).
     n = N * N
+    lowmask = (1 << n) - 1
     rows = []
     for r in range(N):
         for c in range(N):
-            mask = 0
-            for dr, dc in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
-                nr, nc = r + dr, c + dc
-                if 0 <= nr < N and 0 <= nc < N:
-                    mask |= 1 << (nr * N + nc)
-            if board[r][c]:
-                mask |= 1 << n
-            rows.append(mask)
+            i = r * N + (N - 1 - c)
+            mask = 1 << i
+            if c > 0:
+                mask |= 1 << (i + 1)
+            if c < N - 1:
+                mask |= 1 << (i - 1)
+            if r > 0:
+                mask |= 1 << (i - N)
+            if r < N - 1:
+                mask |= 1 << (i + N)
+            rows.append(mask | (1 << (n + i)))
     where = [-1] * n
     row = 0
     for col in range(n):
@@ -47,7 +63,7 @@ def gf_solve(N, board):
             if rows[i] & bit:
                 piv = i
                 break
-        if piv == -1:
+        if piv < 0:
             continue
         rows[row], rows[piv] = rows[piv], rows[row]
         where[col] = row
@@ -56,75 +72,43 @@ def gf_solve(N, board):
             if i != row and (rows[i] & bit):
                 rows[i] ^= prow
         row += 1
-    varmask = (1 << n) - 1
-    for i in range(n):
-        if (rows[i] & varmask) == 0 and (rows[i] >> n) & 1:
-            return None, None
-    particular = 0
+        if row == n:
+            break
+    pivots = []
     for col in range(n):
-        r = where[col]
-        if r != -1 and ((rows[r] >> n) & 1):
-            particular |= 1 << col
-    basis = []
+        w = where[col]
+        if w >= 0:
+            pivots.append((col, rows[w] >> n))
+    consistency = []
+    for i in range(n):
+        if (rows[i] & lowmask) == 0:
+            t = rows[i] >> n
+            if t:
+                consistency.append(t)
+    combos = [0]
     for free in range(n):
         if where[free] == -1:
             vec = 1 << free
             for col in range(n):
-                r = where[col]
-                if r != -1 and ((rows[r] >> free) & 1):
+                w = where[col]
+                if w >= 0 and ((rows[w] >> free) & 1):
                     vec |= 1 << col
-            basis.append(vec)
-    return particular, basis
+            combos += [cb ^ vec for cb in combos]
+    return pivots, consistency, combos
 
 
-def chase_min(N, board):
-    """Meet-in-the-middle fallback: enumerate first-row presses, chase down."""
-    best = None
-    for first in range(1 << N):
-        grid = [row[:] for row in board]
-        presses = [[0] * N for _ in range(N)]
-        total = 0
-        for c in range(N):
-            if (first >> c) & 1:
-                presses[0][c] = 1
-                total += 1
-                for dr, dc in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
-                    nr, nc = dr, c + dc
-                    if 0 <= nr < N and 0 <= nc < N:
-                        grid[nr][nc] ^= 1
-        for r in range(1, N):
-            for c in range(N):
-                if grid[r - 1][c]:
-                    presses[r][c] = 1
-                    total += 1
-                    for dr, dc in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
-                        nr, nc = r + dr, c + dc
-                        if 0 <= nr < N and 0 <= nc < N:
-                            grid[nr][nc] ^= 1
-        if all(v == 0 for v in grid[N - 1]):
-            if best is None or total < best:
-                best = total
-    return -1 if best is None else best
-
-
-def min_presses(N, board):
-    particular, basis = gf_solve(N, board)
-    if particular is None:
-        return -1
-    if len(basis) > 22:
-        return chase_min(N, board)
-    best = bin(particular).count('1')
-    k = len(basis)
-    # Gray-code style enumeration over nullspace
-    cur = particular
-    prev_gray = 0
-    for mask in range(1, 1 << k):
-        gray = mask ^ (mask >> 1)
-        diff = gray ^ prev_gray
-        idx = diff.bit_length() - 1
-        cur ^= basis[idx]
-        prev_gray = gray
-        pc = bin(cur).count('1')
+def min_presses(op, b):
+    pivots, consistency, combos = op
+    for t in consistency:
+        if (t & b).bit_count() & 1:
+            return -1
+    x = 0
+    for col, t in pivots:
+        if (t & b).bit_count() & 1:
+            x |= 1 << col
+    best = x.bit_count()
+    for cb in combos[1:]:
+        pc = (x ^ cb).bit_count()
         if pc < best:
             best = pc
     return best
@@ -132,19 +116,25 @@ def min_presses(N, board):
 
 def main():
     data, outpath = read_input()
-    lines = [ln.strip() for ln in data.strip().splitlines() if ln.strip() != '']
-    if not lines:
+    toks = data.split()
+    if not toks:
         return
-    B = int(lines[0])
+    B = int(toks[0])
     idx = 1
+    ops = {}
     out = []
     for _ in range(B):
-        N = int(lines[idx]); idx += 1
-        board = []
-        for i in range(N):
-            s = lines[idx]; idx += 1
-            board.append([1 if ch == '1' else 0 for ch in s[:N]])
-        out.append(str(min_presses(N, board)))
+        N = int(toks[idx])
+        idx += 1
+        b = 0
+        for r in range(N):
+            b |= int(toks[idx], 2) << (r * N)
+            idx += 1
+        op = ops.get(N)
+        if op is None:
+            op = build_operator(N)
+            ops[N] = op
+        out.append(str(min_presses(op, b)))
     write_output('\n'.join(out) + '\n', outpath)
 
 
